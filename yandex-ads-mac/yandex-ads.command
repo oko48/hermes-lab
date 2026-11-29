@@ -1,10 +1,14 @@
 #!/bin/bash
-# Яндекс-монитор: объявления Директа по Липецку.
-# Открывает реальный браузер по очереди на каждый запрос и делает 3 скриншота
-# (верх / середина / низ страницы). Режим инкогнито, чтобы персонализация
-# не портила картину. Первый запуск macOS спросит разрешения — жмём Разрешить.
-# Использование: bash ~/yandex-ads.command   (или двойной клик по .command)
+# Яндекс-монитор объявлений Директа по Липецку (v2, после code-review Claude Code).
+# Открывает реальный браузер (инкогнито) по списку запросов, делает 3 JPEG-кадра
+# на каждый: верх / середина / низ выдачи. Регион — Липецк (lr=9).
+# Первый запуск: macOS попросит «Запись экрана» и «Управление клавиатурой» — Разрешить.
+# Запуск: bash ~/путь/до/yandex-ads-mac/yandex-ads.command
 set -euo pipefail
+trap 'echo ""; echo "⚠️ Сбой на строке $LINENO. Сфотографируй это окно и пришли мне — разберусь."; read -rp "Нажми Enter для выхода " _' ERR
+
+caffeinate -dimsu & CAFF=$!   # не даём маку уснуть во время прогона
+trap 'kill $CAFF 2>/dev/null || true' EXIT
 
 # ==== список запросов (правь под себя) ====
 QUERIES=(
@@ -19,86 +23,79 @@ QUERIES=(
   "курсы тестировщика Липецк"
   "IT работа Липецк обучение"
 )
+LR=9                       # код региона «Липецк» в Яндексе
+SHOTS=3                    # кадров на запрос
+LOAD_WAIT=9                # сек на загрузку тяжёлой выдачи
+SCROLL_WAIT=3              # сек между кадрами
 
-SHOTS_PER_QUERY=3      # верх, середина, низ
-LOAD_WAIT=8            # секунд на загрузку страницы
-SCROLL_WAIT=3          # секунд между кадрами
-
-OUT="$HOME/YandexAds/$(date +%Y-%m-%d_%H-%M)"
+TS=$(date +%Y-%m-%d_%H-%M)
+OUT="$HOME/YandexAds/$TS"
 mkdir -p "$OUT"
 
-# браузер: Chrome предпочтительно, иначе Safari
-if [ -d "/Applications/Google Chrome.app" ]; then
-  BR="Google Chrome"
-elif [ -d "/Applications/Safari.app" ]; then
-  BR="Safari"
-else
-  echo "Не нашёл ни Chrome, ни Safari."; exit 1
-fi
+if open -Ra "Google Chrome" 2>/dev/null; then BR="Google Chrome"
+elif open -Ra Safari 2>/dev/null; then BR="Safari"
+else echo "Не нашёл ни Chrome, ни Safari"; exit 1; fi
 
-echo "Браузер: $BR"
-echo "Папка со скринами: $OUT"
-echo "Первый запрос откроется через 3 секунды. Если выскочит баннер cookies —"
-echo "один раз нажми «Принять»/«Allow», дальше скрипт сам."
-sleep 3
+echo "Браузер: $BR | регион: Липецк (lr=$LR)"
+echo "Скрины пойдут в: $OUT"
+echo ""
+echo "ВАЖНО перед стартом:"
+echo "  • если Chrome открывается впервые — открой его заранее и закрой"
+echo "    приветственные окна («сделать браузером по умолчанию», «войти»);"
+echo "  • при первом запросе может встать баннер cookie — скрипт сам нажмёт Enter,"
+echo "    в этот момент ничего не трогай;"
+echo "  • если macOS спросит разрешения (Запись экрана / Аксессуары /"
+echo "    Управление Chrome) — нажми «Открыть настройки», поставь галочку"
+echo "    Терминалу, и запусти скрипт заново."
+sleep 4
 
 i=0
 for Q in "${QUERIES[@]}"; do
   i=$((i+1))
   NUM=$(printf "%02d" "$i")
-  ENC=$(python3 - "$Q" <<'PY'
-import sys, urllib.parse
-print(urllib.parse.quote(sys.argv[1]))
-PY
-)
-  URL="https://yandex.ru/search/?text=${ENC}&lr=2122"   # lr=2122 — регион Липецк
+  ENC="${Q// /+}"          # пробелы в «+», остальное браузер закодирует сам
+  URL="https://yandex.ru/search/?text=${ENC}&lr=${LR}"
 
-  # приватное окно Chrome (инкогнито); Safari — приватное окно через меню
   if [ "$BR" = "Google Chrome" ]; then
     open -na "Google Chrome" --args --incognito "$URL"
   else
-    osascript <<OSA
-tell application "Safari"
-  activate
-  make new document with properties {URL:"$URL"}
-end tell
-tell application "System Events" to tell process "Safari"
-  try
-    click menu item "Новое приватное окно" of menu "Файл" of menu bar 1
-    delay 1
-    set value of text field 1 of sheet 1 of window 1 to "$URL"
-    key code 36
-  end try
-end tell
-OSA
+    echo "  (Safari: приватность не гарантируется — лучше запустить в Chrome)"
+    open -na Safari --args "$URL" 2>/dev/null || open "$URL"
+  fi
+  sleep 2
+  osascript -e "tell application \"$BR\" to activate" 2>/dev/null || true
+
+  # прячем Терминал (F11/mission-control hide? нет) — минимизируем окно Терминала
+  osascript -e 'tell application "System Events" to tell process "Terminal"
+    try
+      set miniaturized of front window to true
+    end try
+  end tell' 2>/dev/null || true
+  sleep 2
+
+  if [ "$i" -eq 1 ]; then
+    # единственный «слепой» Enter — снять cookie-баннер
+    osascript -e 'tell application "System Events" to keystroke return' 2>/dev/null || true
+    sleep 2
   fi
 
-  sleep "$LOAD_WAIT"
-  osascript -e 'tell application "System Events" to keystroke return' 2>/dev/null || true
-  sleep 1
-
-  for j in $(seq 1 "$SHOTS_PER_QUERY"); do
-    screencapture -x -o "$OUT/${NUM}-q${j}.png"
-    # прокрутка вниз на экран
-    osascript -e 'tell application "System Events" to key code 121' 2>/dev/null || true
+  for j in $(seq 1 "$SHOTS"); do
+    screencapture -x -o -t jpg "$OUT/${NUM}-q${j}.jpg"
+    osascript -e 'tell application "System Events" to key code 121' 2>/dev/null || true  # PageDown
     sleep "$SCROLL_WAIT"
   done
-  echo "  [$NUM] «$Q» — снято $SHOTS_PER_QUERY кадров"
+  echo "  [$NUM/${#QUERIES[@]}] «$Q» — ок"
 
-  # закрыть окно, чтобы не копить десятки
-  osascript <<OSA
-tell application "$BR" to close front window
-OSA
-  sleep 1
+  osascript -e "tell application \"$BR\" to close front window" 2>/dev/null || true
+  sleep $((5 + RANDOM % 6))   # случайная пауза — меньше шансов на капчу
 done
 
 cd "$HOME/YandexAds"
-zip -qr "ads-$(date +%Y-%m-%d_%H-%M).zip" "$(basename "$OUT")"
-ZIPFILE="$HOME/YandexAds/ads-$(date +%Y-%m-%d_%H-%M).zip"
+zip -qr "ads-$TS.zip" "$(basename "$OUT")" || ditto -c -k --sequesterRsrc "$(basename "$OUT")" "ads-$TS.zip"
 open "$OUT"
 
 echo ""
-echo "Готово. Скрины: $OUT"
-echo "Архив для отправки: $ZIPFILE"
-echo "Пришли этот zip мне в Telegram — разберу каждое объявление в матрицу."
-echo "Совет: прогони скрипт ещё раз вечером (объявления ротируются в течение дня)."
+echo "✅ Готово. Скрины: $OUT"
+echo "Архив: $HOME/YandexAds/ads-$TS.zip"
+echo "Пришли zip (или все jpg) мне в Telegram — соберу матрицу объявлений."
+echo "Повтори прогон вечером: объявления ротируются в течение дня."
